@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Uploaded test projects
+backend/uploads/
+
+# Node
+node_modules/
+dist/
+dist-ssr/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Editor
+.idea/
+.DS_Store
