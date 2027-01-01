@@ -13,6 +13,7 @@ VULNERABILITY_PATTERNS = {
     ]
 }
 
+
 USER_INPUT_PATTERNS = [
     r"req\.query",
     r"req\.params",
@@ -22,42 +23,88 @@ USER_INPUT_PATTERNS = [
     r"request\.json"
 ]
 
+
 WEAK_VALIDATION_PATTERNS = [
     r"\.startsWith\s*\(",
     r"\.endsWith\s*\(",
     r"\.includes\s*\("
 ]
 
+
 URL_PARSE_PATTERN = (
     r"(?:(?:const|let|var)\s+)?(\w+)\s*=\s*"
     r"(?:new\s+URL|URL\.parse)\s*\(\s*(\w+)"
 )
+
 
 HOSTNAME_VALIDATION_PATTERNS = [
     r"\.hostname\s*={2,3}\s*",
     r"\.hostname\s*!={1,2}\s*"
 ]
 
+
 ALLOWLIST_PATTERN = r"(?:allowlist|whitelist)"
+
+
+def remove_js_comments(content: str) -> str:
+    """
+    JavaScript ve TypeScript yorumlarını temizler.
+    String ifadelerini korur.
+    """
+
+    pattern = r"""
+        ("(?:\\.|[^"\\])*")
+        |('(?:\\.|[^'\\])*')
+        |(`(?:\\.|[^`\\])*`)
+        |(//[^\n]*)
+        |(/\*[\s\S]*?\*/)
+    """
+
+    def replace_match(match):
+        if match.group(1) or match.group(2) or match.group(3):
+            return match.group(0)
+
+        return " " * len(match.group(0))
+
+    return re.sub(pattern, replace_match, content, flags=re.VERBOSE)
+
 
 
 def find_block_end(lines: list, start_index: int):
     """
-    Açılan süslü parantezin kapandığı satırı bulur.
-    Basit satır tabanlı analizdir.
+    JavaScript kodundaki süslü parantezleri takip ederek
+    bloğun eşleşen kapanış satırını bulur.
+    String ve template literal içeriklerini dikkate almaz.
     """
 
     depth = 0
     started = False
+    in_string = None
+    escaped = False
 
     for index in range(start_index, len(lines)):
-
         line = lines[index]
 
         for char in line:
+
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == in_string:
+                    in_string = None
+
+                continue
+
+            if char in ('"', "'", "`"):
+                in_string = char
+                continue
+
             if char == "{":
                 depth += 1
                 started = True
+
             elif char == "}":
                 depth -= 1
 
@@ -67,6 +114,73 @@ def find_block_end(lines: list, start_index: int):
     return None
 
 
+def get_block_lines(lines: list, start_index: int):
+    """
+    Verilen satırdan başlayan bloğun satırlarını döndürür.
+    """
+
+    end_index = find_block_end(lines, start_index)
+
+    if end_index is None:
+        return [], None
+
+    return lines[start_index:end_index + 1], end_index
+
+
+
+def has_matching_try_catch(lines: list, parse_line: int) -> bool:
+    """
+    URL ayrıştırma satırının try bloğu içinde olup olmadığını
+    ve ilgili catch bloğunun bulunup bulunmadığını kontrol eder.
+    """
+
+    try_start = None
+
+    for index in range(parse_line - 1, -1, -1):
+        if re.search(r"\btry\s*\{", lines[index]):
+            try_start = index
+            break
+
+    if try_start is None:
+        return False
+
+    brace_count = 0
+    parse_inside_try = False
+
+    for index in range(try_start, len(lines)):
+
+        line = lines[index]
+
+        brace_count += line.count("{")
+        brace_count -= line.count("}")
+
+        if index == parse_line - 1:
+            parse_inside_try = brace_count > 0
+
+        if index < parse_line - 1:
+            continue
+
+        if not parse_inside_try:
+            return False
+
+        # Aynı satırdaki catch bloğunu kontrol et.
+        if re.search(r"}\s*catch\s*\(", line):
+            return True
+
+        # Sonraki satırdaki catch bloğunu kontrol et.
+        if brace_count <= 0:
+
+            if index + 1 < len(lines):
+                if re.search(r"\bcatch\s*\(", lines[index + 1]):
+                    return True
+
+            return False
+
+    return False
+
+
+
+
 
 def analyze_validation_flow(
     lines: list,
@@ -74,28 +188,81 @@ def analyze_validation_flow(
     variable: str,
     url_aliases: list
 ) -> dict:
+    """
+    Hostname kontrollerini, redirect bloğunu ve
+    reddetme dalını inceler.
+    """
 
     evidence = []
+
+    def find_else_end(start_index: int, brace_index: int):
+        """Else bloğunun açılış parantezinden itibaren kapanışı bulur."""
+
+        depth = 0
+        in_string = None
+        escaped = False
+
+        for line_index in range(start_index, len(lines)):
+            line = lines[line_index]
+
+            start_char = brace_index if line_index == start_index else 0
+
+            for char in line[start_char:]:
+
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == in_string:
+                        in_string = None
+                    continue
+
+                if char in ('"', "'", "`"):
+                    in_string = char
+                    continue
+
+                if char == "{":
+                    depth += 1
+
+                elif char == "}":
+                    depth -= 1
+
+                    if depth == 0:
+                        return line_index
+
+        return None
 
     for index, line in enumerate(lines):
 
         if index + 1 >= usage_line:
             break
 
+        if not re.search(r"\bif\s*\(", line):
+            continue
+
+        if_end = find_block_end(lines, index)
+
+        if if_end is None:
+            continue
+
+        condition_lines = lines[index:if_end + 1]
+        condition_text = " ".join(condition_lines)
+
         references_variable = bool(
-            re.search(rf"\b{re.escape(variable)}\b", line)
+            re.search(rf"\b{re.escape(variable)}\b", condition_text)
         )
 
         references_alias = any(
             re.search(
                 rf"\b{re.escape(alias)}\s*\.\s*hostname\b",
-                line
+                condition_text
             )
             for alias in url_aliases
         )
 
         hostname_check = any(
-            re.search(pattern, line, re.IGNORECASE)
+            re.search(pattern, condition_text, re.IGNORECASE)
             for pattern in HOSTNAME_VALIDATION_PATTERNS
         )
 
@@ -104,93 +271,84 @@ def analyze_validation_flow(
         ) or not hostname_check:
             continue
 
-        if not re.search(r"\bif\s*\(", line):
-            continue
-
-        block_end = find_block_end(lines, index)
-
-        if block_end is None:
-            continue
-
         redirect_inside_if = any(
-            re.search(r"\.redirect\s*\(|\.location\s*\(", lines[j])
-            for j in range(index + 1, min(block_end + 1, usage_line))
+            re.search(
+                r"\.redirect\s*\(|\.location\s*\(",
+                lines[j]
+            )
+            for j in range(index + 1, min(if_end + 1, usage_line))
         )
 
         if not redirect_inside_if:
             continue
 
-        # } else { veya ayrı satırdaki else kontrolü
-        else_line_index = block_end
-        else_line = lines[else_line_index]
+        else_start = None
+        else_brace_index = None
 
-        has_else = bool(
-            re.search(r"}\s*else\s*{", else_line)
-        )
+        # } else { aynı satırdaysa
+        same_line_else = re.search(r"}\s*else\s*{", lines[if_end])
 
-        if not has_else:
-            else_line_index = block_end + 1
+        if same_line_else:
+            else_start = if_end
+            else_brace_index = lines[if_end].find(
+                "{", same_line_else.start()
+            )
+
+        else:
+            # else { bir sonraki satırdaysa
+            next_index = if_end + 1
 
             while (
-                else_line_index < len(lines)
-                and not lines[else_line_index].strip()
+                next_index < len(lines)
+                and not lines[next_index].strip()
             ):
-                else_line_index += 1
+                next_index += 1
 
-            if else_line_index < len(lines):
-                has_else = bool(
-                    re.match(r"\s*else\b", lines[else_line_index])
-                )
+            if (
+                next_index < len(lines)
+                and re.match(r"\s*else\s*{", lines[next_index])
+            ):
+                else_start = next_index
+                else_brace_index = lines[next_index].find("{")
 
         rejection_branch = False
 
-       
-
-        if has_else:
-            if re.search(r"}\s*else\s*{", lines[else_line_index]):
-                else_lines = [lines[else_line_index]]
-                depth = 1
-
-                for item in lines[else_line_index + 1:]:
-                    else_lines.append(item)
-                    depth += item.count("{")
-                    depth -= item.count("}")
-
-                    if depth == 0:
-                        break
-            else:
-                else_end = find_block_end(lines, else_line_index)
-                else_lines = (
-                    lines[else_line_index:else_end + 1]
-                    if else_end is not None
-                    else []
-                )
-
-            else_has_redirect = any(
-                re.search(
-                    r"\.redirect\s*\(|\.location\s*\(",
-                    item
-                )
-                for item in else_lines
+        if (
+            else_start is not None
+            and else_brace_index is not None
+        ):
+            else_end = find_else_end(
+                else_start,
+                else_brace_index
             )
 
-            rejection_branch = (
-                bool(else_lines)
-                and not else_has_redirect
-                and any(
+            if else_end is not None:
+                else_lines = lines[else_start:else_end + 1]
+
+                else_has_redirect = any(
+                    re.search(
+                        r"\.redirect\s*\(|\.location\s*\(",
+                        item
+                    )
+                    for item in else_lines
+                )
+
+                has_rejection_action = any(
                     re.search(
                         r"\.status\s*\(|\.send\s*\(|\.json\s*\(|throw\b|return\b",
                         item
                     )
                     for item in else_lines
                 )
-            )
 
-                
+                rejection_branch = (
+                    not else_has_redirect
+                    and has_rejection_action
+                )
 
         evidence.append({
             "line": index + 1,
-            "code": line.strip(),
+            "code": condition_text.strip(),
             "type": "conditional_hostname_check"
         })
 
@@ -207,10 +365,15 @@ def analyze_validation_flow(
     }
 
 
-
 def analyze_file_context(path: str, content: str, patterns: list) -> list:
+    """
+    Dosyadaki kullanıcı girdilerini ve güvenlik açısından
+    riskli fonksiyon kullanımlarını inceler.
+    """
 
-    lines = content.splitlines()
+    cleaned_content = remove_js_comments(content)
+    lines = cleaned_content.splitlines()
+
     sources = []
     usages = []
 
@@ -271,6 +434,7 @@ def analyze_file_context(path: str, content: str, patterns: list) -> list:
         parse_error_handling = False
 
         for source in matched_variables:
+
             variable = source["variable"]
             url_aliases = []
 
@@ -289,21 +453,13 @@ def analyze_file_context(path: str, content: str, patterns: list) -> list:
 
                     if original_variable == variable:
                         url_aliases.append(alias)
-                                                # try/catch içinde URL ayrıştırma kontrolü
-                        try_found = False
-                        catch_found = False
 
-                        for check_line in lines[:line_number + 1]:
-                            if re.search(r"\btry\s*\{", check_line):
-                                try_found = True
-
-                        for check_line in lines[line_number:]:
-                            if re.search(r"\bcatch\s*\(", check_line):
-                                catch_found = True
-                                break
-
-                        if try_found and catch_found:
+                        if has_matching_try_catch(
+                            lines,
+                            line_number
+                        ):
                             parse_error_handling = True
+
             for line_number, line in enumerate(lines, start=1):
 
                 if line_number >= usage["line"]:
@@ -370,10 +526,13 @@ def analyze_file_context(path: str, content: str, patterns: list) -> list:
 
         if strong_evidence:
             validation_status = "strong_validation_detected"
+
         elif weak_evidence:
             validation_status = "weak_validation_detected"
+
         elif matched_variables:
             validation_status = "no_validation_detected"
+
         else:
             validation_status = "validation_uncertain"
 
@@ -412,19 +571,25 @@ def analyze_vulnerability_context(
     vulnerabilities: list,
     source_files: list
 ) -> dict:
+    """
+    Güvenlik açıklarını kaynak kod içerisindeki kullanımlarla eşleştirir.
+    """
 
     results = []
 
     for vulnerability in vulnerabilities:
 
         vulnerability_id = vulnerability.get("id")
+
         patterns = VULNERABILITY_PATTERNS.get(
-            vulnerability_id, []
+            vulnerability_id,
+            []
         )
 
         affected_usages = []
 
         if patterns:
+
             for source_file in source_files:
 
                 path = source_file.get("path", "")
@@ -450,8 +615,10 @@ def analyze_vulnerability_context(
 
         if user_input_found:
             context_status = "potentially_exposed"
+
         elif affected_usages:
             context_status = "function_used"
+
         else:
             context_status = "not_found"
 
